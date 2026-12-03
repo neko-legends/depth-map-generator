@@ -42,19 +42,19 @@ button {
 
 .scale-stage {
   position: absolute;
-  top: 50%;
-  left: 50%;
-  width: 1920px;
-  height: 1080px;
-  transform: translate(-50%, -50%) scale(var(--ui-scale));
-  transform-origin: center center;
+  top: 0;
+  left: 0;
+  width: var(--stage-width, 1920px);
+  height: var(--stage-height, 1080px);
+  transform: scale(var(--ui-scale));
+  transform-origin: 0 0;
 }
 
 .app-shell {
   display: grid;
   grid-template-columns: 380px 1fr;
-  width: 1920px;
-  height: 1080px;
+  width: 100%;
+  height: 100%;
   overflow: hidden;
 }
 
@@ -460,6 +460,7 @@ select:disabled {
 
 .topbar {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
   gap: 24px;
@@ -473,6 +474,8 @@ select:disabled {
 
 .actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   gap: 10px;
   align-items: center;
 }
@@ -1098,4 +1101,27 @@ button:disabled {
   to {
     transform: rotate(360deg);
   }
+}
+
+/* Tall (portrait) windows: stack the drop zone above a bigger preview and fold
+   the runtime row into two columns so nothing is clipped. */
+[data-stage-shape="tall"] .media-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+[data-stage-shape="tall"] .preview-images,
+[data-stage-shape="tall"] .preview-panel > .preview-empty {
+  height: 460px;
+}
+
+[data-stage-shape="tall"] .preview-images > div > .preview-empty {
+  height: 430px;
+}
+
+[data-stage-shape="tall"] .preview-images img {
+  max-height: 430px;
+}
+
+[data-stage-shape="tall"] .workspace-runtime {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }

@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { getCurrentWindow, PhysicalSize } from "@tauri-apps/api/window";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   CheckCircle2,
   Cpu,
@@ -179,7 +179,7 @@ const DEFAULT_AGENT_API_PORT = 17334;
 const MDA_DEFAULT_MIGRATION_KEY = "depthmapai.mdaDefaultMigration.v1";
 const KEEP_LOADED_DEFAULT_MIGRATION_KEY = "depthmapai.keepLoadedDefaultMigration.v2";
 const MODEL_PROMPT_SEEN_KEY = "depthmapai.modelPromptSeen.v1";
-const APP_VERSION = "v26.11.9";
+const APP_VERSION = "v26.12.3";
 const DEVICE_OPTIONS: Device[] = ["auto", "cuda", "mps", "cpu"];
 const OUTPUT_FORMAT_OPTIONS: OutputFormat[] = ["png8", "png16", "npy"];
 const MODEL_REPO_OPTIONS: ModelRepo[] = [
@@ -779,9 +779,19 @@ function App() {
   );
 
   useEffect(() => {
+    // Fill the whole window at any size or aspect ratio (tiling window managers
+    // such as Hyprland choose the size). Scale by area so a 16:9 window looks
+    // exactly as designed, and never lay out smaller than 1280x720 so nothing
+    // gets cramped; the stage takes the window's own shape, so no letterboxing.
     const updateScale = () => {
-      const scale = Math.min(window.innerWidth / 1920, window.innerHeight / 1080);
-      document.documentElement.style.setProperty("--ui-scale", String(scale));
+      const width = Math.max(1, window.innerWidth);
+      const height = Math.max(1, window.innerHeight);
+      const scale = Math.min(Math.sqrt((width * height) / (1920 * 1080)), width / 1280, height / 720);
+      const rootStyle = document.documentElement.style;
+      rootStyle.setProperty("--ui-scale", String(scale));
+      rootStyle.setProperty("--stage-width", `${width / scale}px`);
+      rootStyle.setProperty("--stage-height", `${height / scale}px`);
+      document.documentElement.dataset.stageShape = height > width * 1.1 ? "tall" : "wide";
     };
     updateScale();
     window.addEventListener("resize", updateScale);
@@ -1150,57 +1160,10 @@ function App() {
         setDragging(false);
       }
     });
-    let aspectTimer: number | undefined;
-    let aspectAdjusting = false;
-    const enforceAspectRatio = async () => {
-      const windowHandle = getCurrentWindow();
-      const size = await windowHandle.outerSize();
-      let width = Math.max(640, size.width);
-      let height = Math.max(360, size.height);
-      const heightFromWidth = Math.round(width * 9 / 16);
-      const widthFromHeight = Math.round(height * 16 / 9);
-
-      if (Math.abs(heightFromWidth - height) <= Math.abs(widthFromHeight - width)) {
-        height = heightFromWidth;
-      } else {
-        width = widthFromHeight;
-      }
-
-      if (width < 640 || height < 360) {
-        width = 640;
-        height = 360;
-      }
-
-      if (Math.abs(width - size.width) > 1 || Math.abs(height - size.height) > 1) {
-        aspectAdjusting = true;
-        try {
-          await windowHandle.setSize(new PhysicalSize(width, height));
-        } finally {
-          window.setTimeout(() => {
-            aspectAdjusting = false;
-          }, 250);
-        }
-      }
-    };
-    const aspectPromise = getCurrentWindow().onResized(() => {
-      if (aspectAdjusting) {
-        return;
-      }
-      if (aspectTimer !== undefined) {
-        window.clearTimeout(aspectTimer);
-      }
-      aspectTimer = window.setTimeout(() => {
-        void enforceAspectRatio();
-      }, 850);
-    });
 
     return () => {
-      if (aspectTimer !== undefined) {
-        window.clearTimeout(aspectTimer);
-      }
       void unlistenPromise.then((unlisten) => unlisten());
       void dragPromise.then((unlisten) => unlisten());
-      void aspectPromise.then((unlisten) => unlisten());
     };
   }, [pushLog, refreshModelStatus, resolvePaths]);
 

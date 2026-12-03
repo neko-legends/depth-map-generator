@@ -663,7 +663,7 @@ dependencies = [
 
 [[package]]
 name = "depth-map-ai-generator"
-version = "26.11.9"
+version = "26.12.3"
 dependencies = [
  "base64 0.22.1",
  "serde",
