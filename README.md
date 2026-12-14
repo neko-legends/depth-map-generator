@@ -39,9 +39,10 @@ in the screenshot. Click any image to view the original asset.
 - The queue keeps output history per source image and shows recent output
   thumbnails first, so tuning changes can be compared without leaving the app.
 - Model selector:
-  - `sy000/MDA/mda_mog_sky_l2` by default, recommended for 12 GB+ VRAM.
-  - `depth-anything/DA3-LARGE-1.1` as a smaller 8 GB+ VRAM fallback.
-  - `depth-anything/DA3-SMALL` for lower VRAM machines around 4 GB+ VRAM.
+  - `depth-anything/DA3MONO-LARGE` by default (`1.34 GB`, `1008px` default `processRes`, 8 GB+ VRAM) — best single-image depth sharpness, clean 3D prop relief, and ~3× faster than MDA at `1008px`.
+  - `sy000/MDA/mda_mog_sky_l2` (`5.42 GB`, recommended for 12 GB+ VRAM) — DA3-Giant fine-tune with sky masking.
+  - `depth-anything/DA3-LARGE-1.1` (`1.64 GB`, 8 GB+ VRAM) as a multi-view DA3 fallback.
+  - `depth-anything/DA3-SMALL` (`137 MB`) for lower VRAM machines around 4 GB+ VRAM.
 - First-launch model picker with Later option.
 - Model download progress with percent and downloaded size.
 - Optional Keep model loaded mode, enabled by default, to keep the selected model warm between

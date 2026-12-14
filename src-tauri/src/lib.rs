@@ -529,7 +529,7 @@ impl AgentServerControl {
 fn default_depth_options() -> DepthOptions {
     DepthOptions {
         device: "auto".to_string(),
-        model_repo: "sy000/MDA/mda_mog_sky_l2".to_string(),
+        model_repo: "depth-anything/DA3MONO-LARGE".to_string(),
         output_format: "png8".to_string(),
         generate_depth: true,
         convert_webp: false,
@@ -541,7 +541,7 @@ fn default_depth_options() -> DepthOptions {
         suffix: "_depth".to_string(),
         resize_mode: "none".to_string(),
         resize_value: 1024,
-        process_res: 504,
+        process_res: 1008,
         process_res_method: "upper_bound_resize".to_string(),
         normalize_low: 1.0,
         normalize_high: 99.0,
@@ -1001,6 +1001,7 @@ fn collect_images(path: &Path, recursive: bool, output: &mut Vec<String>) {
 
 fn model_cache_name(model_repo: &str) -> Result<&'static str, String> {
     match model_repo {
+        "depth-anything/DA3MONO-LARGE" => Ok("DA3MONO-LARGE"),
         "sy000/MDA/mda_mog_sky_l2" => Ok("MDA-DA3-MoG-Sky"),
         "depth-anything/DA3-LARGE-1.1" => Ok("DA3-LARGE-1.1"),
         "depth-anything/DA3-SMALL" => Ok("DA3-SMALL"),
@@ -1010,6 +1011,7 @@ fn model_cache_name(model_repo: &str) -> Result<&'static str, String> {
 
 fn model_size_bytes(model_repo: &str) -> Result<u64, String> {
     match model_repo {
+        "depth-anything/DA3MONO-LARGE" => Ok(1_336_734_448),
         "sy000/MDA/mda_mog_sky_l2" => Ok(5_423_360_059),
         "depth-anything/DA3-LARGE-1.1" => Ok(1_643_843_860),
         "depth-anything/DA3-SMALL" => Ok(137_000_000),
@@ -1017,8 +1019,9 @@ fn model_size_bytes(model_repo: &str) -> Result<u64, String> {
     }
 }
 
-fn supported_models() -> [&'static str; 3] {
+fn supported_models() -> [&'static str; 4] {
     [
+        "depth-anything/DA3MONO-LARGE",
         "sy000/MDA/mda_mog_sky_l2",
         "depth-anything/DA3-LARGE-1.1",
         "depth-anything/DA3-SMALL",
@@ -1036,9 +1039,9 @@ fn model_file_for(model_dir: &Path, model_repo: &str) -> Result<PathBuf, String>
             .join("checkpoints")
             .join("MDA")
             .join("DA3_MOG_Sky_LogL2.ckpt")),
-        "depth-anything/DA3-LARGE-1.1" | "depth-anything/DA3-SMALL" => {
-            Ok(model_dir.join("model.safetensors"))
-        }
+        "depth-anything/DA3MONO-LARGE"
+        | "depth-anything/DA3-LARGE-1.1"
+        | "depth-anything/DA3-SMALL" => Ok(model_dir.join("model.safetensors")),
         _ => Err(format!("Unsupported depth model: {model_repo}")),
     }
 }
@@ -1070,15 +1073,15 @@ fn persistent_worker(
     let jobs_dir = app_data.join("jobs");
     let env_dir = resolve_env_dir(app)?;
     let models_root = resolve_models_root(app)?;
-    let model_dir = model_dir_for(&models_root, "sy000/MDA/mda_mog_sky_l2")?;
-    fs::create_dir_all(&jobs_dir).map_err(|error| format!("Unable to create jobs dir: {error}"))?;
-
-    let job_id = Uuid::new_v4().to_string();
-    let job_path = jobs_dir.join(format!("persistent-{job_id}.json"));
     let options = DepthOptions {
         keep_model_loaded: true,
         ..default_depth_options()
     };
+    let model_dir = model_dir_for(&models_root, &options.model_repo)?;
+    fs::create_dir_all(&jobs_dir).map_err(|error| format!("Unable to create jobs dir: {error}"))?;
+
+    let job_id = Uuid::new_v4().to_string();
+    let job_path = jobs_dir.join(format!("persistent-{job_id}.json"));
     let job = WorkerJob {
         paths: Vec::new(),
         options,
@@ -1380,7 +1383,7 @@ WebP conversion:
 python -m pip install pillow==12.2.0
 
 Depth generation:
-python -m pip install huggingface_hub==1.15.0 requests==2.34.2 numpy==1.26.4 pillow==12.2.0 opencv-python==4.11.0.86 safetensors==0.7.0 addict==2.4.0
+python -m pip install huggingface_hub==1.15.0 requests==2.34.2 numpy==1.26.4 pillow==12.2.0 opencv-python==4.11.0.86 safetensors==0.7.0 addict==2.4.0 pycolmap==4.2.1
 python -m pip install --upgrade torch==2.11.0 torchvision==0.26.0
 NVIDIA machines:
 python -m pip install --upgrade --force-reinstall torch==2.11.0+cu128 torchvision==0.26.0+cu128 --index-url https://download.pytorch.org/whl/cu128
@@ -1391,6 +1394,7 @@ MDA runtime, installed only when the MDA model is selected:
 python -m pip install PyYAML==6.0.3 omegaconf==2.3.0 einops==0.8.2 scipy==1.17.1 tqdm==4.67.3 sympy==1.14.0 lightning-bolts==0.7.0
 
 Model files are downloaded separately from:
+- https://huggingface.co/depth-anything/DA3MONO-LARGE
 - https://huggingface.co/sy000/MDA
 - https://github.com/biansy000/MDA/archive/0a4ae22e6994a9794dfb24a1275c7fbf59112f2a.zip
 - https://huggingface.co/depth-anything/DA3-LARGE-1.1
@@ -2660,5 +2664,22 @@ mod tests {
         history.begin("c", "generate", 1);
         history.finish_after_exit("c", true, Err("killed".to_string()), "Depth worker");
         assert_eq!(history.get("c").unwrap().status, "canceled");
+    }
+
+    #[test]
+    fn da3mono_large_is_supported_and_default_at_1008() {
+        let models = supported_models();
+        assert_eq!(models[0], "depth-anything/DA3MONO-LARGE");
+        assert_eq!(
+            model_cache_name("depth-anything/DA3MONO-LARGE").unwrap(),
+            "DA3MONO-LARGE"
+        );
+        assert_eq!(
+            model_size_bytes("depth-anything/DA3MONO-LARGE").unwrap(),
+            1_336_734_448
+        );
+        let defaults = default_depth_options();
+        assert_eq!(defaults.model_repo, "depth-anything/DA3MONO-LARGE");
+        assert_eq!(defaults.process_res, 1008);
     }
 }

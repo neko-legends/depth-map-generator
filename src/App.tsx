@@ -23,6 +23,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 type Device = "auto" | "cuda" | "mps" | "cpu" | `cuda:${number}`;
 type OutputFormat = "png8" | "png16" | "npy";
 type ModelRepo =
+  | "depth-anything/DA3MONO-LARGE"
   | "sy000/MDA/mda_mog_sky_l2"
   | "depth-anything/DA3-LARGE-1.1"
   | "depth-anything/DA3-SMALL";
@@ -151,7 +152,7 @@ type ImageModal = {
 
 const defaultOptions: DepthOptions = {
   device: "auto",
-  modelRepo: "sy000/MDA/mda_mog_sky_l2",
+  modelRepo: "depth-anything/DA3MONO-LARGE",
   outputFormat: "png8",
   generateDepth: true,
   convertWebp: false,
@@ -164,7 +165,7 @@ const defaultOptions: DepthOptions = {
   suffix: "_depth",
   resizeMode: "none",
   resizeValue: 1024,
-  processRes: 504,
+  processRes: 1008,
   processResMethod: "upper_bound_resize",
   normalizeLow: 1,
   normalizeHigh: 99,
@@ -177,12 +178,14 @@ const AGENT_STORAGE_KEY = "depthmapai.agentControlEnabled.v1";
 const AGENT_PORT_STORAGE_KEY = "depthmapai.agentApiPort.v1";
 const DEFAULT_AGENT_API_PORT = 17334;
 const MDA_DEFAULT_MIGRATION_KEY = "depthmapai.mdaDefaultMigration.v1";
+const DA3MONO_DEFAULT_MIGRATION_KEY = "depthmapai.da3monoDefaultMigration.v1";
 const KEEP_LOADED_DEFAULT_MIGRATION_KEY = "depthmapai.keepLoadedDefaultMigration.v2";
 const MODEL_PROMPT_SEEN_KEY = "depthmapai.modelPromptSeen.v1";
 const APP_VERSION = "v26.12.3";
 const DEVICE_OPTIONS: Device[] = ["auto", "cuda", "mps", "cpu"];
 const OUTPUT_FORMAT_OPTIONS: OutputFormat[] = ["png8", "png16", "npy"];
 const MODEL_REPO_OPTIONS: ModelRepo[] = [
+  "depth-anything/DA3MONO-LARGE",
   "sy000/MDA/mda_mog_sky_l2",
   "depth-anything/DA3-LARGE-1.1",
   "depth-anything/DA3-SMALL"
@@ -195,17 +198,23 @@ const PROCESS_RES_METHOD_OPTIONS: ProcessResMethod[] = [
   "lower_bound_crop"
 ];
 const MODEL_DETAILS: Record<ModelRepo, { name: string; size: string; vram: string; note: string }> = {
+  "depth-anything/DA3MONO-LARGE": {
+    name: "DA3MONO-LARGE",
+    size: "1.34 GB",
+    vram: "Recommended: 8 GB+ VRAM",
+    note: "Best single-image depth: crisp edges, clean 3D prop relief, and 3x faster at 1008px."
+  },
   "sy000/MDA/mda_mog_sky_l2": {
     name: "MDA-DA3-MoG-Sky",
     size: "5.42 GB",
     vram: "Recommended: 12 GB+ VRAM",
-    note: "Sharper edge depth and fewer flying points."
+    note: "DA3-Giant fine-tune with sharp background edges and sky masking."
   },
   "depth-anything/DA3-LARGE-1.1": {
     name: "DA3-LARGE-1.1",
     size: "1.64 GB",
     vram: "Recommended: 8 GB+ VRAM",
-    note: "Strong fallback with a smaller download."
+    note: "Multi-view DA3 fallback."
   },
   "depth-anything/DA3-SMALL": {
     name: "DA3-SMALL",
@@ -292,6 +301,13 @@ function loadSavedOptions(): DepthOptions {
     ) {
       loaded.modelRepo = defaultOptions.modelRepo;
       window.localStorage.setItem(MDA_DEFAULT_MIGRATION_KEY, "done");
+    }
+    if (window.localStorage.getItem(DA3MONO_DEFAULT_MIGRATION_KEY) !== "done") {
+      if (parsed.modelRepo === "sy000/MDA/mda_mog_sky_l2" && parsed.processRes === 504) {
+        loaded.modelRepo = defaultOptions.modelRepo;
+        loaded.processRes = defaultOptions.processRes;
+      }
+      window.localStorage.setItem(DA3MONO_DEFAULT_MIGRATION_KEY, "done");
     }
     if (window.localStorage.getItem(KEEP_LOADED_DEFAULT_MIGRATION_KEY) !== "done") {
       loaded.keepModelLoaded = defaultOptions.keepModelLoaded;

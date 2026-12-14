@@ -18,7 +18,8 @@ from tempfile import TemporaryDirectory
 
 
 MDA_MODEL_REPO = "sy000/MDA/mda_mog_sky_l2"
-DEFAULT_MODEL_REPO = MDA_MODEL_REPO
+DA3MONO_LARGE_MODEL_REPO = "depth-anything/DA3MONO-LARGE"
+DEFAULT_MODEL_REPO = DA3MONO_LARGE_MODEL_REPO
 DA3_COMMIT = "41736238f5bced4debf3f2a12375d2466874866d"
 DA3_REPO = f"git+https://github.com/ByteDance-Seed/depth-anything-3.git@{DA3_COMMIT}"
 MDA_HF_REPO = "sy000/MDA"
@@ -40,6 +41,7 @@ ML_PACKAGES = [
     "opencv-python==4.11.0.86",
     "safetensors==0.7.0",
     "addict==2.4.0",
+    "pycolmap==4.2.1",
 ]
 PYTORCH_CPU_PACKAGES = ["torch==2.11.0", "torchvision==0.26.0"]
 PYTORCH_CUDA_PACKAGES = ["torch==2.11.0+cu128", "torchvision==0.26.0+cu128"]
@@ -54,6 +56,7 @@ MDA_RUNTIME_PACKAGES = [
     "lightning-bolts==0.7.0",
 ]
 MODEL_SIZES = {
+    DA3MONO_LARGE_MODEL_REPO: 1_336_734_448,
     MDA_MODEL_REPO: 5_423_360_059,
     "depth-anything/DA3-LARGE-1.1": 1_643_843_860,
     "depth-anything/DA3-SMALL": 137_000_000,
@@ -297,6 +300,16 @@ def model_display_name(model_repo: str) -> str:
     if is_mda_model(model_repo):
         return "MDA-DA3-MoG-Sky"
     return model_repo.split("/")[-1]
+
+
+def ensure_da3_runtime_deps() -> None:
+    try:
+        import pycolmap  # noqa: F401
+        return
+    except ModuleNotFoundError:
+        pass
+    pip = [sys.executable, "-m", "pip"]
+    run_checked(pip + ["install", "pycolmap==4.2.1"], "Installing DA3 runtime dependency (pycolmap)")
 
 
 def ensure_mda_python_deps(env_dir: Path) -> None:
@@ -819,7 +832,7 @@ def prepare_mda_view(image_path: Path, size: int, patch_size: int, img_norm: Any
 def mda_depth_for_image(torch: Any, loaded: Any, image_path: Path, options: dict[str, Any], device: Any) -> Any:
     views, original_size = prepare_mda_view(
         image_path,
-        int(options.get("processRes", 504)),
+        int(options.get("processRes", 1008)),
         int(getattr(loaded, "patch_size", 14)),
         loaded.img_norm,
     )
@@ -923,6 +936,7 @@ class ModelCache:
             model = model._replace(model=model.model.to(device=device).eval())
         else:
             deactivate_mda_source()
+            ensure_da3_runtime_deps()
             from depth_anything_3.api import DepthAnything3
 
             resolved_model_dir = ensure_model(model_repo, model_dir)
@@ -1034,13 +1048,26 @@ def run_job(job: dict[str, Any], cache: ModelCache | None = None) -> None:
                         assert active_device is not None
                         depth = mda_depth_for_image(torch, model, inference_path, options, active_device)
                     else:
+                        from PIL import Image
+
+                        with Image.open(inference_path) as src_img:
+                            orig_w, orig_h = src_img.size
                         with torch.inference_mode():
                             prediction = model.inference(
                                 [str(inference_path)],
-                                process_res=int(options.get("processRes", 504)),
+                                process_res=int(options.get("processRes", 1008)),
                                 process_res_method=options.get("processResMethod", "upper_bound_resize"),
                             )
-                            depth = prediction.depth[0]
+                            raw_depth = prediction.depth[0]
+                            depth_tensor = torch.as_tensor(raw_depth, dtype=torch.float32)
+                            if depth_tensor.shape[-2:] != (orig_h, orig_w):
+                                depth_tensor = torch.nn.functional.interpolate(
+                                    depth_tensor.unsqueeze(0).unsqueeze(0),
+                                    size=(orig_h, orig_w),
+                                    mode="bilinear",
+                                    align_corners=False,
+                                )[0, 0]
+                            depth = depth_tensor.detach().cpu().numpy()
                 save_depth(
                     depth,
                     output_path,

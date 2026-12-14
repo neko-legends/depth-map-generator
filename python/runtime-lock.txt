@@ -18,6 +18,7 @@ pillow==12.2.0
 opencv-python==4.11.0.86
 safetensors==0.7.0
 addict==2.4.0
+pycolmap==4.2.1
 
 --torch-cpu
 torch==2.11.0
