@@ -81,6 +81,22 @@ struct ModelStatus {
     size_bytes: u64,
 }
 
+fn default_normal_model_repo() -> String {
+    "prs-eth/marigold-normals-v1-1".to_string()
+}
+
+fn default_normal_process_res() -> u32 {
+    1024
+}
+
+fn default_normal_steps() -> u32 {
+    4
+}
+
+fn default_normal_suffix() -> String {
+    "_normal".to_string()
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct DepthOptions {
@@ -88,6 +104,16 @@ struct DepthOptions {
     model_repo: String,
     output_format: String,
     generate_depth: bool,
+    #[serde(default)]
+    generate_normal: bool,
+    #[serde(default = "default_normal_model_repo")]
+    normal_model_repo: String,
+    #[serde(default = "default_normal_process_res")]
+    normal_process_res: u32,
+    #[serde(default = "default_normal_steps")]
+    normal_steps: u32,
+    #[serde(default = "default_normal_suffix")]
+    normal_suffix: String,
     convert_webp: bool,
     webp_quality: u8,
     invert: bool,
@@ -112,6 +138,7 @@ struct WorkerJob {
     app_data_dir: String,
     env_dir: String,
     model_dir: String,
+    normal_model_dir: String,
     download_only: bool,
     preload_only: bool,
 }
@@ -532,6 +559,11 @@ fn default_depth_options() -> DepthOptions {
         model_repo: "depth-anything/DA3MONO-LARGE".to_string(),
         output_format: "png8".to_string(),
         generate_depth: true,
+        generate_normal: false,
+        normal_model_repo: default_normal_model_repo(),
+        normal_process_res: default_normal_process_res(),
+        normal_steps: default_normal_steps(),
+        normal_suffix: default_normal_suffix(),
         convert_webp: false,
         webp_quality: 92,
         invert: true,
@@ -1005,6 +1037,7 @@ fn model_cache_name(model_repo: &str) -> Result<&'static str, String> {
         "sy000/MDA/mda_mog_sky_l2" => Ok("MDA-DA3-MoG-Sky"),
         "depth-anything/DA3-LARGE-1.1" => Ok("DA3-LARGE-1.1"),
         "depth-anything/DA3-SMALL" => Ok("DA3-SMALL"),
+        "prs-eth/marigold-normals-v1-1" => Ok("Marigold-Normals-v1-1"),
         _ => Err(format!("Unsupported depth model: {model_repo}")),
     }
 }
@@ -1015,16 +1048,18 @@ fn model_size_bytes(model_repo: &str) -> Result<u64, String> {
         "sy000/MDA/mda_mog_sky_l2" => Ok(5_423_360_059),
         "depth-anything/DA3-LARGE-1.1" => Ok(1_643_843_860),
         "depth-anything/DA3-SMALL" => Ok(137_000_000),
+        "prs-eth/marigold-normals-v1-1" => Ok(2_580_000_000),
         _ => Err(format!("Unsupported depth model: {model_repo}")),
     }
 }
 
-fn supported_models() -> [&'static str; 4] {
+fn supported_models() -> [&'static str; 5] {
     [
         "depth-anything/DA3MONO-LARGE",
         "sy000/MDA/mda_mog_sky_l2",
         "depth-anything/DA3-LARGE-1.1",
         "depth-anything/DA3-SMALL",
+        "prs-eth/marigold-normals-v1-1",
     ]
 }
 
@@ -1042,6 +1077,9 @@ fn model_file_for(model_dir: &Path, model_repo: &str) -> Result<PathBuf, String>
         "depth-anything/DA3MONO-LARGE"
         | "depth-anything/DA3-LARGE-1.1"
         | "depth-anything/DA3-SMALL" => Ok(model_dir.join("model.safetensors")),
+        "prs-eth/marigold-normals-v1-1" => Ok(model_dir
+            .join("unet")
+            .join("diffusion_pytorch_model.fp16.safetensors")),
         _ => Err(format!("Unsupported depth model: {model_repo}")),
     }
 }
@@ -1078,6 +1116,7 @@ fn persistent_worker(
         ..default_depth_options()
     };
     let model_dir = model_dir_for(&models_root, &options.model_repo)?;
+    let normal_model_dir = model_dir_for(&models_root, &options.normal_model_repo)?;
     fs::create_dir_all(&jobs_dir).map_err(|error| format!("Unable to create jobs dir: {error}"))?;
 
     let job_id = Uuid::new_v4().to_string();
@@ -1088,6 +1127,7 @@ fn persistent_worker(
         app_data_dir: app_data.display().to_string(),
         env_dir: env_dir.display().to_string(),
         model_dir: model_dir.display().to_string(),
+        normal_model_dir: normal_model_dir.display().to_string(),
         download_only: false,
         preload_only: false,
     };
@@ -1256,6 +1296,7 @@ fn enqueue_persistent_job(
     let env_dir = resolve_env_dir(&app)?;
     let models_root = resolve_models_root(&app)?;
     let model_dir = model_dir_for(&models_root, &options.model_repo)?;
+    let normal_model_dir = model_dir_for(&models_root, &options.normal_model_repo)?;
     let job_id = Uuid::new_v4().to_string();
     let job = WorkerJob {
         paths,
@@ -1263,6 +1304,7 @@ fn enqueue_persistent_job(
         app_data_dir: app_data.display().to_string(),
         env_dir: env_dir.display().to_string(),
         model_dir: model_dir.display().to_string(),
+        normal_model_dir: normal_model_dir.display().to_string(),
         download_only: false,
         preload_only,
     };
@@ -1668,7 +1710,7 @@ fn start_depth_job_core(
     if active_jobs.is_busy()? {
         return Err("Another job is already running.".to_string());
     }
-    if options.keep_model_loaded && options.generate_depth {
+    if options.keep_model_loaded && (options.generate_depth || options.generate_normal) {
         return enqueue_persistent_job(app, persistent_workers, active_jobs, paths, options, false);
     }
 
@@ -1679,6 +1721,7 @@ fn start_depth_job_core(
     let env_dir = resolve_env_dir(&app)?;
     let models_root = resolve_models_root(&app)?;
     let model_dir = model_dir_for(&models_root, &options.model_repo)?;
+    let normal_model_dir = model_dir_for(&models_root, &options.normal_model_repo)?;
     fs::create_dir_all(&jobs_dir).map_err(|error| format!("Unable to create jobs dir: {error}"))?;
 
     let job_id = Uuid::new_v4().to_string();
@@ -1689,6 +1732,7 @@ fn start_depth_job_core(
         app_data_dir: app_data.display().to_string(),
         env_dir: env_dir.display().to_string(),
         model_dir: model_dir.display().to_string(),
+        normal_model_dir: normal_model_dir.display().to_string(),
         download_only: false,
         preload_only: false,
     };
@@ -1759,12 +1803,14 @@ fn download_model(app: AppHandle, model_repo: String) -> Result<String, String> 
         model_repo,
         ..default_depth_options()
     };
+    let normal_model_dir = model_dir_for(&models_root, &options.normal_model_repo)?;
     let job = WorkerJob {
         paths: Vec::new(),
         options,
         app_data_dir: app_data.display().to_string(),
         env_dir: env_dir.display().to_string(),
         model_dir: model_dir.display().to_string(),
+        normal_model_dir: normal_model_dir.display().to_string(),
         download_only: true,
         preload_only: false,
     };
@@ -1815,7 +1861,7 @@ fn preload_model(
     active_jobs: State<'_, ActiveJobState>,
     options: DepthOptions,
 ) -> Result<String, String> {
-    if !options.keep_model_loaded || !options.generate_depth {
+    if !options.keep_model_loaded || (!options.generate_depth && !options.generate_normal) {
         return Ok("Model preload disabled.".to_string());
     }
     enqueue_persistent_job(
@@ -2670,9 +2716,14 @@ mod tests {
     fn da3mono_large_is_supported_and_default_at_1008() {
         let models = supported_models();
         assert_eq!(models[0], "depth-anything/DA3MONO-LARGE");
+        assert!(models.contains(&"prs-eth/marigold-normals-v1-1"));
         assert_eq!(
             model_cache_name("depth-anything/DA3MONO-LARGE").unwrap(),
             "DA3MONO-LARGE"
+        );
+        assert_eq!(
+            model_cache_name("prs-eth/marigold-normals-v1-1").unwrap(),
+            "Marigold-Normals-v1-1"
         );
         assert_eq!(
             model_size_bytes("depth-anything/DA3MONO-LARGE").unwrap(),
@@ -2681,5 +2732,19 @@ mod tests {
         let defaults = default_depth_options();
         assert_eq!(defaults.model_repo, "depth-anything/DA3MONO-LARGE");
         assert_eq!(defaults.process_res, 1008);
+        assert!(!defaults.generate_normal);
+        assert_eq!(defaults.normal_model_repo, "prs-eth/marigold-normals-v1-1");
+        assert_eq!(defaults.normal_process_res, 1024);
+        assert_eq!(defaults.normal_steps, 4);
+        assert_eq!(defaults.normal_suffix, "_normal");
+
+        let merged = agent_options_from_request(Some(serde_json::json!({
+            "generateNormal": true,
+            "normalProcessRes": 768
+        })))
+        .unwrap();
+        assert!(merged.generate_normal);
+        assert_eq!(merged.normal_process_res, 768);
+        assert_eq!(merged.model_repo, "depth-anything/DA3MONO-LARGE");
     }
 }

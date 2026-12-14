@@ -43,6 +43,11 @@ tqdm==4.67.3
 sympy==1.14.0
 lightning-bolts==0.7.0
 
+--normal-runtime
+diffusers==0.39.0
+transformers==5.17.0
+accelerate==1.16.0
+
 --source-pins
 depth-anything-3 git commit 41736238f5bced4debf3f2a12375d2466874866d
 biansy000/MDA git commit 0a4ae22e6994a9794dfb24a1275c7fbf59112f2a

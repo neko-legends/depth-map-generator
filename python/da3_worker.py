@@ -19,7 +19,9 @@ from tempfile import TemporaryDirectory
 
 MDA_MODEL_REPO = "sy000/MDA/mda_mog_sky_l2"
 DA3MONO_LARGE_MODEL_REPO = "depth-anything/DA3MONO-LARGE"
+MARIGOLD_NORMAL_MODEL_REPO = "prs-eth/marigold-normals-v1-1"
 DEFAULT_MODEL_REPO = DA3MONO_LARGE_MODEL_REPO
+DEFAULT_NORMAL_MODEL_REPO = MARIGOLD_NORMAL_MODEL_REPO
 DA3_COMMIT = "41736238f5bced4debf3f2a12375d2466874866d"
 DA3_REPO = f"git+https://github.com/ByteDance-Seed/depth-anything-3.git@{DA3_COMMIT}"
 MDA_HF_REPO = "sy000/MDA"
@@ -55,11 +57,17 @@ MDA_RUNTIME_PACKAGES = [
     "sympy==1.14.0",
     "lightning-bolts==0.7.0",
 ]
+NORMAL_RUNTIME_PACKAGES = [
+    "diffusers==0.39.0",
+    "transformers==5.17.0",
+    "accelerate==1.16.0",
+]
 MODEL_SIZES = {
     DA3MONO_LARGE_MODEL_REPO: 1_336_734_448,
     MDA_MODEL_REPO: 5_423_360_059,
     "depth-anything/DA3-LARGE-1.1": 1_643_843_860,
     "depth-anything/DA3-SMALL": 137_000_000,
+    MARIGOLD_NORMAL_MODEL_REPO: 2_580_000_000,
 }
 MODEL_SIDE_FILES = (".gitattributes", "README.md", "config.json")
 PYTHON_VERSION_RE = re.compile(r"Python\s+(\d+)\.(\d+)\.(\d+)")
@@ -296,9 +304,15 @@ def is_mda_model(model_repo: str) -> bool:
     return model_repo == MDA_MODEL_REPO
 
 
+def is_normal_model(model_repo: str) -> bool:
+    return model_repo == MARIGOLD_NORMAL_MODEL_REPO
+
+
 def model_display_name(model_repo: str) -> str:
     if is_mda_model(model_repo):
         return "MDA-DA3-MoG-Sky"
+    if is_normal_model(model_repo):
+        return "Marigold-Normals-v1-1"
     return model_repo.split("/")[-1]
 
 
@@ -310,6 +324,60 @@ def ensure_da3_runtime_deps() -> None:
         pass
     pip = [sys.executable, "-m", "pip"]
     run_checked(pip + ["install", "pycolmap==4.2.1"], "Installing DA3 runtime dependency (pycolmap)")
+
+
+def ensure_normal_runtime_deps() -> None:
+    try:
+        import diffusers  # noqa: F401
+        import transformers  # noqa: F401
+        import accelerate  # noqa: F401
+        return
+    except ModuleNotFoundError:
+        pass
+    pip = [sys.executable, "-m", "pip"]
+    run_checked(
+        pip + ["install", *NORMAL_RUNTIME_PACKAGES, "huggingface_hub==1.15.0", "numpy==1.26.4"],
+        "Installing surface normal runtime packages",
+    )
+
+
+def ensure_marigold_normal_model(model_repo: str, model_dir: Path) -> Path:
+    marker = model_dir / "unet" / "diffusion_pytorch_model.fp16.safetensors"
+    if marker.exists():
+        return model_dir
+    from huggingface_hub import snapshot_download
+
+    model_dir.mkdir(parents=True, exist_ok=True)
+    emit(
+        "download_progress",
+        f"Downloading {model_display_name(model_repo)} (fp16)",
+        modelRepo=model_repo,
+        bytesDownloaded=0,
+        bytesTotal=MODEL_SIZES.get(model_repo, 2_580_000_000),
+        percent=0.0,
+    )
+    snapshot_download(
+        repo_id=model_repo,
+        local_dir=str(model_dir),
+        allow_patterns=[
+            "model_index.json",
+            "*.json",
+            "*.txt",
+            "*fp16.safetensors",
+            "tokenizer/*",
+            "scheduler/*",
+        ],
+    )
+    total = MODEL_SIZES.get(model_repo, 2_580_000_000)
+    emit(
+        "download_progress",
+        f"Downloaded {model_display_name(model_repo)}",
+        modelRepo=model_repo,
+        bytesDownloaded=total,
+        bytesTotal=total,
+        percent=100.0,
+    )
+    return model_dir
 
 
 def ensure_mda_python_deps(env_dir: Path) -> None:
@@ -874,20 +942,43 @@ class ModelCache:
         self.device: str | None = None
         self.device_obj: Any | None = None
         self.requested_device: str | None = None
+        self.normal_pipe: Any | None = None
+        self.normal_model_repo: str | None = None
+        self.normal_device: str | None = None
+        self.normal_device_obj: Any | None = None
+        self.normal_requested_device: str | None = None
 
-    def clear(self) -> None:
+    def clear_depth(self) -> None:
         if self.model is not None:
             del self.model
         self.model = None
+        self.model_repo = None
+        self.device = None
+        self.device_obj = None
+        self.requested_device = None
         if self.torch is not None and hasattr(self.torch, "cuda"):
             try:
                 self.torch.cuda.empty_cache()
             except Exception:
                 pass
-        self.model_repo = None
-        self.device = None
-        self.device_obj = None
-        self.requested_device = None
+
+    def clear_normal(self) -> None:
+        if self.normal_pipe is not None:
+            del self.normal_pipe
+        self.normal_pipe = None
+        self.normal_model_repo = None
+        self.normal_device = None
+        self.normal_device_obj = None
+        self.normal_requested_device = None
+        if self.torch is not None and hasattr(self.torch, "cuda"):
+            try:
+                self.torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    def clear(self) -> None:
+        self.clear_depth()
+        self.clear_normal()
 
     def load(self, options: dict[str, Any], model_dir: Path, env_dir: Path | None = None) -> tuple[Any, Any, Any]:
         model_repo = options.get("modelRepo", DEFAULT_MODEL_REPO)
@@ -912,10 +1003,18 @@ class ModelCache:
             )
             return self.torch, self.model, self.device_obj
 
-        device = choose_device(requested_device)
+        if (
+            self.normal_device_obj is not None
+            and self.normal_requested_device == requested_device
+        ):
+            device = self.normal_device_obj
+            if device.type == "cuda" and device.index is not None:
+                torch_module.cuda.set_device(device.index)
+        else:
+            device = choose_device(requested_device)
         device_key = str(device)
 
-        self.clear()
+        self.clear_depth()
         if is_mda_model(model_repo):
             if env_dir is not None:
                 ensure_mda_python_deps(env_dir)
@@ -959,6 +1058,65 @@ class ModelCache:
         )
         return torch_module, model, device
 
+    def load_normal(self, options: dict[str, Any], normal_model_dir: Path) -> tuple[Any, Any, Any]:
+        normal_repo = options.get("normalModelRepo", DEFAULT_NORMAL_MODEL_REPO)
+        requested_device = str(options.get("device") or "auto")
+        emit("model", f"Preparing {model_display_name(normal_repo)} runtime")
+        import torch as torch_module
+
+        if (
+            self.normal_pipe is not None
+            and self.torch is not None
+            and self.normal_device_obj is not None
+            and self.normal_model_repo == normal_repo
+            and self.normal_requested_device == requested_device
+        ):
+            if self.normal_device_obj.type == "cuda" and self.normal_device_obj.index is not None:
+                torch_module.cuda.set_device(self.normal_device_obj.index)
+            emit(
+                "model_ready",
+                f"{model_display_name(normal_repo)} is already loaded on {self.normal_device}.",
+                modelRepo=normal_repo,
+                device=self.normal_device,
+            )
+            return self.torch, self.normal_pipe, self.normal_device_obj
+
+        if self.device_obj is not None and self.requested_device == requested_device:
+            device = self.device_obj
+            if device.type == "cuda" and device.index is not None:
+                torch_module.cuda.set_device(device.index)
+        else:
+            device = choose_device(requested_device)
+        device_key = str(device)
+
+        self.clear_normal()
+        ensure_normal_runtime_deps()
+        from diffusers import MarigoldNormalsPipeline
+
+        resolved_dir = ensure_marigold_normal_model(normal_repo, normal_model_dir)
+        emit("model", f"Loading {model_display_name(normal_repo)} on {device_key}", modelRepo=normal_repo, device=device_key)
+        dtype = torch_module.float16 if device.type in ("cuda", "mps") else torch_module.float32
+        pipe = MarigoldNormalsPipeline.from_pretrained(
+            str(resolved_dir),
+            variant="fp16" if dtype == torch_module.float16 else None,
+            torch_dtype=dtype,
+        ).to(device)
+        pipe.set_progress_bar_config(disable=True)
+
+        self.torch = torch_module
+        self.normal_pipe = pipe
+        self.normal_model_repo = normal_repo
+        self.normal_device = device_key
+        self.normal_device_obj = device
+        self.normal_requested_device = requested_device
+        emit(
+            "model_ready",
+            f"{model_display_name(normal_repo)} loaded on {device_key}.",
+            modelRepo=normal_repo,
+            device=device_key,
+        )
+        return torch_module, pipe, device
+
 
 def warm_model(torch: Any, model: Any, options: dict[str, Any], device: Any) -> None:
     from PIL import Image
@@ -984,36 +1142,53 @@ def run_job(job: dict[str, Any], cache: ModelCache | None = None) -> None:
     options = job["options"]
     paths = [Path(path) for path in job["paths"]]
     generate_depth = bool(options.get("generateDepth", True))
+    generate_normal = bool(options.get("generateNormal", False))
     convert_webp = bool(options.get("convertWebp", False))
     model = None
+    normal_pipe = None
     torch = None
     active_device = None
     download_only = bool(job.get("download_only", False))
     preload_only = bool(job.get("preload_only", False))
     overwrite = bool(options.get("overwrite", False))
+    normal_model_dir = Path(
+        job.get("normal_model_dir")
+        or str(Path(job["model_dir"]).parent / "Marigold-Normals-v1-1")
+    )
 
     if preload_only:
-        if not generate_depth:
-            emit("done", "Depth generation is disabled; model preload skipped.")
+        if not generate_depth and not generate_normal:
+            emit("done", "Depth and normal generation are disabled; model preload skipped.")
             return
         model_cache = cache or ModelCache()
-        torch, model, active_device = model_cache.load(options, Path(job["model_dir"]), Path(job["env_dir"]))
-        warm_model(torch, model, options, active_device)
-        emit("done", f"{model_display_name(options.get('modelRepo', DEFAULT_MODEL_REPO))} is loaded and ready.")
+        loaded_names: list[str] = []
+        if generate_depth:
+            torch, model, active_device = model_cache.load(options, Path(job["model_dir"]), Path(job["env_dir"]))
+            warm_model(torch, model, options, active_device)
+            loaded_names.append(model_display_name(options.get("modelRepo", DEFAULT_MODEL_REPO)))
+        if generate_normal:
+            torch, normal_pipe, active_device = model_cache.load_normal(options, normal_model_dir)
+            loaded_names.append(model_display_name(options.get("normalModelRepo", DEFAULT_NORMAL_MODEL_REPO)))
+        emit("done", f"{' + '.join(loaded_names)} loaded and ready.")
         return
 
     if download_only:
         model_repo = options.get("modelRepo", DEFAULT_MODEL_REPO)
-        ensure_model(model_repo, Path(job["model_dir"]))
+        if is_normal_model(model_repo):
+            ensure_marigold_normal_model(model_repo, Path(job["model_dir"]))
+        else:
+            ensure_model(model_repo, Path(job["model_dir"]))
         emit("done", f"{model_display_name(model_repo)} is ready.")
         return
 
-    if not generate_depth and not convert_webp:
-        raise RuntimeError("No outputs selected. Enable depth generation or WebP conversion.")
+    if not generate_depth and not generate_normal and not convert_webp:
+        raise RuntimeError("No outputs selected. Enable depth, normal map, or WebP conversion.")
 
+    model_cache = cache or ModelCache()
     if generate_depth:
-        model_cache = cache or ModelCache()
         torch, model, active_device = model_cache.load(options, Path(job["model_dir"]), Path(job["env_dir"]))
+    if generate_normal:
+        torch, normal_pipe, active_device = model_cache.load_normal(options, normal_model_dir)
 
     succeeded = 0
     failures: list[str] = []
@@ -1039,45 +1214,75 @@ def run_job(job: dict[str, Any], cache: ModelCache | None = None) -> None:
                 outputs.append(str(webp_path))
                 emit("setup", f"{image_path.name}: {webp_note}")
 
-            if generate_depth:
-                assert torch is not None
-                assert model is not None
+            if generate_depth or generate_normal:
                 with TemporaryDirectory(prefix="depthmapai-") as temp:
                     inference_path = resized_input_for(image_path, options, Path(temp))
-                    if is_mda_model(options.get("modelRepo", DEFAULT_MODEL_REPO)):
-                        assert active_device is not None
-                        depth = mda_depth_for_image(torch, model, inference_path, options, active_device)
-                    else:
+                    if generate_depth:
+                        assert torch is not None
+                        assert model is not None
+                        if is_mda_model(options.get("modelRepo", DEFAULT_MODEL_REPO)):
+                            assert active_device is not None
+                            depth = mda_depth_for_image(torch, model, inference_path, options, active_device)
+                        else:
+                            from PIL import Image
+
+                            with Image.open(inference_path) as src_img:
+                                orig_w, orig_h = src_img.size
+                            with torch.inference_mode():
+                                prediction = model.inference(
+                                    [str(inference_path)],
+                                    process_res=int(options.get("processRes", 1008)),
+                                    process_res_method=options.get("processResMethod", "upper_bound_resize"),
+                                )
+                                raw_depth = prediction.depth[0]
+                                depth_tensor = torch.as_tensor(raw_depth, dtype=torch.float32)
+                                if depth_tensor.shape[-2:] != (orig_h, orig_w):
+                                    depth_tensor = torch.nn.functional.interpolate(
+                                        depth_tensor.unsqueeze(0).unsqueeze(0),
+                                        size=(orig_h, orig_w),
+                                        mode="bilinear",
+                                        align_corners=False,
+                                    )[0, 0]
+                                depth = depth_tensor.detach().cpu().numpy()
+                        save_depth(
+                            depth,
+                            output_path,
+                            options["outputFormat"],
+                            bool(options["invert"]),
+                            float(options.get("normalizeLow", 1.0)),
+                            float(options.get("normalizeHigh", 99.0)),
+                            float(options.get("depthGamma", 1.0)),
+                        )
+                        outputs.append(str(output_path))
+
+                    if generate_normal:
+                        assert torch is not None
+                        assert normal_pipe is not None
                         from PIL import Image
 
+                        normal_output_path = output_path_for(
+                            image_path,
+                            str(options.get("normalSuffix") or "_normal"),
+                            "png8",
+                            options,
+                            overwrite,
+                        )
+                        normal_res = max(256, min(1024, int(options.get("normalProcessRes", 1024))))
+                        normal_steps = max(1, min(20, int(options.get("normalSteps", 4))))
                         with Image.open(inference_path) as src_img:
-                            orig_w, orig_h = src_img.size
+                            rgb_img = src_img.convert("RGB")
+                            target_size = rgb_img.size
                         with torch.inference_mode():
-                            prediction = model.inference(
-                                [str(inference_path)],
-                                process_res=int(options.get("processRes", 1008)),
-                                process_res_method=options.get("processResMethod", "upper_bound_resize"),
+                            normal_pred = normal_pipe(
+                                rgb_img,
+                                num_inference_steps=normal_steps,
+                                processing_resolution=normal_res,
                             )
-                            raw_depth = prediction.depth[0]
-                            depth_tensor = torch.as_tensor(raw_depth, dtype=torch.float32)
-                            if depth_tensor.shape[-2:] != (orig_h, orig_w):
-                                depth_tensor = torch.nn.functional.interpolate(
-                                    depth_tensor.unsqueeze(0).unsqueeze(0),
-                                    size=(orig_h, orig_w),
-                                    mode="bilinear",
-                                    align_corners=False,
-                                )[0, 0]
-                            depth = depth_tensor.detach().cpu().numpy()
-                save_depth(
-                    depth,
-                    output_path,
-                    options["outputFormat"],
-                    bool(options["invert"]),
-                    float(options.get("normalizeLow", 1.0)),
-                    float(options.get("normalizeHigh", 99.0)),
-                    float(options.get("depthGamma", 1.0)),
-                )
-                outputs.append(str(output_path))
+                        normal_img = normal_pipe.image_processor.visualize_normals(normal_pred.prediction)[0]
+                        if normal_img.size != target_size:
+                            normal_img = normal_img.resize(target_size, Image.Resampling.BILINEAR)
+                        normal_img.save(normal_output_path)
+                        outputs.append(str(normal_output_path))
 
             emit(
                 "image_done",
@@ -1136,7 +1341,12 @@ def main() -> int:
     job = json.loads(job_path.read_text(encoding="utf-8"))
 
     if os.environ.get("DEPTHMAPAI_VENV_ACTIVE") != "1":
-        need_depth = args.daemon or bool(job.get("options", {}).get("generateDepth", True))
+        job_opts = job.get("options", {})
+        need_depth = (
+            args.daemon
+            or bool(job_opts.get("generateDepth", True))
+            or bool(job_opts.get("generateNormal", False))
+        )
         try:
             return relaunch_in_env(job_path, Path(job["env_dir"]), need_depth, args.daemon)
         except Exception as error:  # noqa: BLE001 - report environment setup failures.

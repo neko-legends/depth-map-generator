@@ -78,6 +78,11 @@ type DepthOptions = {
   modelRepo: ModelRepo;
   outputFormat: OutputFormat;
   generateDepth: boolean;
+  generateNormal: boolean;
+  normalModelRepo: string;
+  normalProcessRes: number;
+  normalSteps: number;
+  normalSuffix: string;
   convertWebp: boolean;
   webpQuality: number;
   invert: boolean;
@@ -155,6 +160,11 @@ const defaultOptions: DepthOptions = {
   modelRepo: "depth-anything/DA3MONO-LARGE",
   outputFormat: "png8",
   generateDepth: true,
+  generateNormal: false,
+  normalModelRepo: "prs-eth/marigold-normals-v1-1",
+  normalProcessRes: 1024,
+  normalSteps: 4,
+  normalSuffix: "_normal",
   convertWebp: false,
   webpQuality: 92,
   invert: true,
@@ -267,6 +277,14 @@ function loadSavedOptions(): DepthOptions {
       modelRepo: coerceChoice(parsed.modelRepo, MODEL_REPO_OPTIONS, defaultOptions.modelRepo),
       outputFormat: coerceChoice(parsed.outputFormat, OUTPUT_FORMAT_OPTIONS, defaultOptions.outputFormat),
       generateDepth: coerceBoolean(parsed.generateDepth, defaultOptions.generateDepth),
+      generateNormal: coerceBoolean(parsed.generateNormal, defaultOptions.generateNormal),
+      normalModelRepo:
+        typeof parsed.normalModelRepo === "string" && parsed.normalModelRepo
+          ? parsed.normalModelRepo
+          : defaultOptions.normalModelRepo,
+      normalProcessRes: coerceNumber(parsed.normalProcessRes, defaultOptions.normalProcessRes, 256, 1024),
+      normalSteps: coerceNumber(parsed.normalSteps, defaultOptions.normalSteps, 1, 20),
+      normalSuffix: typeof parsed.normalSuffix === "string" ? parsed.normalSuffix : defaultOptions.normalSuffix,
       convertWebp: coerceBoolean(parsed.convertWebp, defaultOptions.convertWebp),
       webpQuality: coerceNumber(parsed.webpQuality, defaultOptions.webpQuality, 1, 100),
       invert: coerceBoolean(parsed.invert, defaultOptions.invert),
@@ -525,6 +543,10 @@ function App() {
         modelRepo: options.modelRepo,
         outputFormat: options.outputFormat,
         generateDepth: options.generateDepth,
+        generateNormal: options.generateNormal,
+        normalProcessRes: options.normalProcessRes,
+        normalSteps: options.normalSteps,
+        normalSuffix: options.normalSuffix,
         convertWebp: options.convertWebp,
         webpQuality: options.webpQuality,
         invert: options.invert,
@@ -1337,8 +1359,8 @@ function App() {
     const rerunningCompletedQueue = pendingPaths.length === 0 && queue.length > 0;
     const runnablePaths = rerunningCompletedQueue ? queue.map((item) => item.path) : pendingPaths;
     if (runnablePaths.length === 0) return;
-    if (!options.generateDepth && !options.convertWebp) {
-      pushLog("Enable depth generation, WebP conversion, or both.");
+    if (!options.generateDepth && !options.generateNormal && !options.convertWebp) {
+      pushLog("Enable depth generation, normal map generation, or WebP conversion.");
       return;
     }
     if (trigger === "auto") {
@@ -1399,7 +1421,7 @@ function App() {
       busy ||
       downloadingModel ||
       preloadingModel ||
-      (!options.generateDepth && !options.convertWebp)
+      (!options.generateDepth && !options.generateNormal && !options.convertWebp)
     ) {
       return;
     }
@@ -1422,6 +1444,7 @@ function App() {
     options.autoGenerateOnChange,
     options.convertWebp,
     options.generateDepth,
+    options.generateNormal,
     preloadingModel,
     queue.length,
     start
@@ -1500,6 +1523,17 @@ function App() {
               }
             />
             <span>Generate depth map</span>
+          </label>
+
+          <label className="toggle">
+            <input
+              type="checkbox"
+              checked={options.generateNormal}
+              onChange={(event) =>
+                setOptions((current) => ({ ...current, generateNormal: event.target.checked }))
+              }
+            />
+            <span>Generate normal map (Marigold)</span>
           </label>
 
           <label className="field">
@@ -1815,7 +1849,7 @@ function App() {
                 Boolean(downloadingModel) ||
                 Boolean(preloadingModel) ||
                 queue.length === 0 ||
-                (!options.generateDepth && !options.convertWebp)
+                (!options.generateDepth && !options.generateNormal && !options.convertWebp)
               }
               onClick={() => void start()}
             >

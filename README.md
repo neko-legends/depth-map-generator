@@ -31,6 +31,7 @@ in the screenshot. Click any image to view the original asset.
 - Cancel active model downloads or batch jobs.
 - Optional resize-before-depth mode with aspect ratio preserved.
 - Depth outputs: 8-bit PNG, 16-bit PNG, or raw `.npy`.
+- Co-resident surface normal maps (`generateNormal: true`): `prs-eth/marigold-normals-v1-1` (`2.58 GB` fp16, `1024px`, 4 DDIM steps) stays loaded in GPU VRAM alongside `DA3MONO-LARGE` so depth and normal maps can be generated in a single pass.
 - Optional source-image WebP conversion, off by default.
 - PNG alpha is preserved with lossless WebP.
 - JPG-style inputs use configurable WebP quality.
