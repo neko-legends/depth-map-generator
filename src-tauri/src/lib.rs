@@ -1455,6 +1455,76 @@ fn resolve_inputs(paths: Vec<String>, recursive: bool) -> Vec<String> {
     output
 }
 
+#[cfg(target_os = "linux")]
+fn get_amd_vram_gpus() -> Vec<GpuVram> {
+    let mut cards: Vec<(u32, PathBuf)> = fs::read_dir("/sys/class/drm")
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let suffix = name.strip_prefix("card")?;
+            let index: u32 = suffix.parse().ok()?;
+            Some((index, entry.path().join("device")))
+        })
+        .collect();
+    cards.sort_by_key(|(idx, _)| *idx);
+
+    let mut rocm_names: Vec<String> = Vec::new();
+    for bin in ["/opt/rocm/bin/rocm-smi", "rocm-smi"] {
+        if let Ok(output) = Command::new(bin).arg("--showproductname").output() {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                for line in text.lines() {
+                    if let Some((_, rhs)) = line.split_once("Card Series:") {
+                        let series = rhs.trim();
+                        if !series.is_empty() {
+                            rocm_names.push(series.to_string());
+                        }
+                    }
+                }
+                if !rocm_names.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut gpus = Vec::new();
+    for (_, dev_dir) in cards {
+        let vendor = fs::read_to_string(dev_dir.join("vendor")).unwrap_or_default();
+        if !vendor.trim().eq_ignore_ascii_case("0x1002") {
+            continue;
+        }
+        let used_bytes: u64 = match fs::read_to_string(dev_dir.join("mem_info_vram_used"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            Some(v) => v,
+            None => continue,
+        };
+        let total_bytes: u64 = match fs::read_to_string(dev_dir.join("mem_info_vram_total"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+        {
+            Some(v) if v > 0 => v,
+            _ => continue,
+        };
+        let gpu_idx = gpus.len();
+        let name = rocm_names
+            .get(gpu_idx)
+            .cloned()
+            .unwrap_or_else(|| format!("AMD Radeon GPU {gpu_idx}"));
+        gpus.push(GpuVram {
+            name,
+            memory_used_mb: used_bytes / (1024 * 1024),
+            memory_total_mb: total_bytes / (1024 * 1024),
+        });
+    }
+    gpus
+}
+
 #[tauri::command]
 fn get_vram_status() -> VramStatus {
     let mut command = Command::new("nvidia-smi");
@@ -1464,48 +1534,49 @@ fn get_vram_status() -> VramStatus {
     ]);
     hide_command_window(&mut command);
 
-    let output = match command.output() {
-        Ok(output) if output.status.success() => output,
-        Ok(output) => {
-            return VramStatus {
-                available: false,
-                gpus: Vec::new(),
-                message: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            };
-        }
-        Err(error) => {
-            return VramStatus {
-                available: false,
-                gpus: Vec::new(),
-                message: format!("VRAM unavailable: {error}"),
-            };
-        }
-    };
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let gpus = stdout
-        .lines()
-        .filter_map(|line| {
-            let parts: Vec<_> = line.split(',').map(str::trim).collect();
-            if parts.len() < 3 {
-                return None;
+    if let Ok(output) = command.output() {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let gpus = stdout
+                .lines()
+                .filter_map(|line| {
+                    let parts: Vec<_> = line.split(',').map(str::trim).collect();
+                    if parts.len() < 3 {
+                        return None;
+                    }
+                    Some(GpuVram {
+                        name: parts[0].to_string(),
+                        memory_used_mb: parts[1].parse().ok()?,
+                        memory_total_mb: parts[2].parse().ok()?,
+                    })
+                })
+                .collect::<Vec<_>>();
+            if !gpus.is_empty() {
+                return VramStatus {
+                    available: true,
+                    message: "OK".to_string(),
+                    gpus,
+                };
             }
-            Some(GpuVram {
-                name: parts[0].to_string(),
-                memory_used_mb: parts[1].parse().ok()?,
-                memory_total_mb: parts[2].parse().ok()?,
-            })
-        })
-        .collect::<Vec<_>>();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let amd_gpus = get_amd_vram_gpus();
+        if !amd_gpus.is_empty() {
+            return VramStatus {
+                available: true,
+                message: "OK (ROCm)".to_string(),
+                gpus: amd_gpus,
+            };
+        }
+    }
 
     VramStatus {
-        available: !gpus.is_empty(),
-        message: if gpus.is_empty() {
-            "No NVIDIA GPUs reported.".to_string()
-        } else {
-            "OK".to_string()
-        },
-        gpus,
+        available: false,
+        gpus: Vec::new(),
+        message: "No NVIDIA or AMD ROCm GPUs reported.".to_string(),
     }
 }
 
@@ -2030,7 +2101,7 @@ fn agent_openapi(port: u16) -> serde_json::Value {
             "/jobs": { "get": { "summary": "List recent jobs with status (running, completed, completed_with_errors, failed, canceled) and errors" } },
             "/jobs/{jobId}": { "get": { "summary": "Get one job's status, outputs, and error message" } },
             "/runtime": { "get": { "summary": "Check local runtime readiness" } },
-            "/vram": { "get": { "summary": "Check NVIDIA VRAM" } },
+            "/vram": { "get": { "summary": "Check GPU VRAM (NVIDIA or AMD ROCm)" } },
             "/models": { "get": { "summary": "List supported model installation status" } },
             "/download-model": { "post": { "summary": "Download the selected model" } },
             "/prepare": { "post": { "summary": "Alias for model download" } },

@@ -29,6 +29,7 @@ MDA_SOURCE_URL = f"https://github.com/biansy000/MDA/archive/{MDA_SOURCE_COMMIT}.
 DEPTH_DEPS_MARKER = ".depthmapai-depth-deps-v4-ready"
 MDA_DEPS_MARKER = ".depthmapai-mda-deps-v2-ready"
 PYTORCH_CUDA_INDEX_URL = "https://download.pytorch.org/whl/cu128"
+PYTORCH_ROCM_INDEX_URL = "https://download.pytorch.org/whl/rocm7.1"
 BOOTSTRAP_PACKAGES = ["pip==26.1.1", "setuptools==70.2.0", "wheel==0.47.0"]
 WEBP_PACKAGES = ["pillow==12.2.0"]
 ML_PACKAGES = [
@@ -42,6 +43,7 @@ ML_PACKAGES = [
 ]
 PYTORCH_CPU_PACKAGES = ["torch==2.11.0", "torchvision==0.26.0"]
 PYTORCH_CUDA_PACKAGES = ["torch==2.11.0+cu128", "torchvision==0.26.0+cu128"]
+PYTORCH_ROCM_PACKAGES = ["torch==2.11.0+rocm7.1", "torchvision==0.26.0+rocm7.1"]
 MDA_RUNTIME_PACKAGES = [
     "PyYAML==6.0.3",
     "omegaconf==2.3.0",
@@ -166,6 +168,27 @@ def nvidia_smi_available() -> bool:
     return True
 
 
+def rocm_gpu_available() -> bool:
+    if platform.system() != "Linux":
+        return False
+    has_rocm_stack = (
+        Path("/dev/kfd").exists()
+        or Path("/opt/rocm/bin/rocm-smi").exists()
+        or shutil.which("rocm-smi") is not None
+    )
+    if not has_rocm_stack:
+        return False
+    drm_root = Path("/sys/class/drm")
+    if drm_root.is_dir():
+        for vendor_file in drm_root.glob("card*/device/vendor"):
+            try:
+                if vendor_file.read_text(encoding="utf-8").strip().lower() == "0x1002":
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def python_starts(python_path: Path) -> bool:
     """True when the interpreter can load its standard library (``--version``
     alone succeeds even for a venv whose base Python cannot be found)."""
@@ -229,22 +252,36 @@ def ensure_env(env_dir: Path, need_depth: bool) -> Path:
         webp_marker.write_text("ok\n", encoding="utf-8")
     if need_depth and not depth_deps_marker.exists():
         has_nvidia_gpu = nvidia_smi_available()
-        torch_install = [
-            "install",
-            "--upgrade",
-            *(PYTORCH_CUDA_PACKAGES if has_nvidia_gpu else PYTORCH_CPU_PACKAGES),
-        ]
+        has_rocm_gpu = (not has_nvidia_gpu) and rocm_gpu_available()
         if has_nvidia_gpu:
-            torch_install += ["--force-reinstall", "--index-url", PYTORCH_CUDA_INDEX_URL]
+            torch_install = [
+                "install",
+                "--upgrade",
+                *PYTORCH_CUDA_PACKAGES,
+                "--force-reinstall",
+                "--index-url",
+                PYTORCH_CUDA_INDEX_URL,
+            ]
+            torch_label = "Installing CUDA PyTorch packages"
+        elif has_rocm_gpu:
+            torch_install = [
+                "install",
+                "--upgrade",
+                *PYTORCH_ROCM_PACKAGES,
+                "--force-reinstall",
+                "--index-url",
+                PYTORCH_ROCM_INDEX_URL,
+            ]
+            torch_label = "Installing ROCm PyTorch packages"
+        else:
+            torch_install = ["install", "--upgrade", *PYTORCH_CPU_PACKAGES]
+            torch_label = "Installing PyTorch packages"
 
         run_checked(
             pip + ["install", *ML_PACKAGES],
             "Installing ML runtime packages",
         )
-        run_checked(
-            pip + torch_install,
-            "Installing CUDA PyTorch packages" if has_nvidia_gpu else "Installing PyTorch packages",
-        )
+        run_checked(pip + torch_install, torch_label)
         run_checked(pip + ["install", "--upgrade", "numpy==1.26.4"], "Pinning compatible NumPy")
         run_checked(pip + ["install", DA3_REPO], "Installing Depth Anything 3")
         depth_marker.write_text("ok\n", encoding="utf-8")
@@ -422,25 +459,59 @@ def relaunch_in_env(job_path: Path, env_dir: Path, need_depth: bool, daemon: boo
     return returncode
 
 
+def pick_best_cuda_device(torch: Any):
+    count = int(torch.cuda.device_count())
+    if count <= 1:
+        torch.cuda.set_device(0)
+        return torch.device("cuda:0")
+
+    best_idx = 0
+    best_free = -1
+    best_total = 0
+    for idx in range(count):
+        try:
+            free_bytes, total_bytes = torch.cuda.mem_get_info(idx)
+        except Exception:
+            free_bytes, total_bytes = 0, 0
+        if free_bytes > best_free:
+            best_free = int(free_bytes)
+            best_total = int(total_bytes)
+            best_idx = idx
+
+    torch.cuda.set_device(best_idx)
+    try:
+        gpu_name = torch.cuda.get_device_name(best_idx)
+    except Exception:
+        gpu_name = f"GPU {best_idx}"
+    gib = 1024 ** 3
+    emit(
+        "model",
+        f"Auto-selected cuda:{best_idx} ({gpu_name}, {best_free / gib:.1f} / {best_total / gib:.1f} GiB free)",
+        device=f"cuda:{best_idx}",
+    )
+    return torch.device(f"cuda:{best_idx}")
+
+
 def choose_device(requested: str):
     import torch
 
     if requested.startswith("cuda:"):
         if not torch.cuda.is_available():
-            raise RuntimeError("A CUDA GPU was requested, but torch.cuda is not available.")
+            raise RuntimeError("A CUDA/ROCm GPU was requested, but torch.cuda is not available.")
         try:
             index = int(requested.split(":", 1)[1])
         except ValueError as error:
-            raise RuntimeError(f"Invalid CUDA device: {requested}") from error
+            raise RuntimeError(f"Invalid GPU device: {requested}") from error
         if index < 0 or index >= torch.cuda.device_count():
             raise RuntimeError(
-                f"CUDA device {index} was requested, but {torch.cuda.device_count()} CUDA device(s) are available."
+                f"GPU device {index} was requested, but {torch.cuda.device_count()} GPU device(s) are available."
             )
-        return torch.device(requested)
+        torch.cuda.set_device(index)
+        return torch.device(f"cuda:{index}")
     if requested == "cuda":
         if not torch.cuda.is_available():
-            raise RuntimeError("CUDA was requested, but torch.cuda is not available.")
-        return torch.device("cuda")
+            raise RuntimeError("GPU acceleration was requested, but torch.cuda is not available.")
+        return pick_best_cuda_device(torch)
     if requested == "mps":
         if not getattr(torch.backends, "mps", None) or not torch.backends.mps.is_available():
             raise RuntimeError("Apple MPS was requested, but it is not available.")
@@ -448,7 +519,7 @@ def choose_device(requested: str):
     if requested == "cpu":
         return torch.device("cpu")
     if torch.cuda.is_available():
-        return torch.device("cuda")
+        return pick_best_cuda_device(torch)
     if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
@@ -788,6 +859,8 @@ class ModelCache:
         self.torch: Any | None = None
         self.model_repo: str | None = None
         self.device: str | None = None
+        self.device_obj: Any | None = None
+        self.requested_device: str | None = None
 
     def clear(self) -> None:
         if self.model is not None:
@@ -800,28 +873,34 @@ class ModelCache:
                 pass
         self.model_repo = None
         self.device = None
+        self.device_obj = None
+        self.requested_device = None
 
-    def load(self, options: dict[str, Any], model_dir: Path, env_dir: Path | None = None) -> tuple[Any, Any]:
+    def load(self, options: dict[str, Any], model_dir: Path, env_dir: Path | None = None) -> tuple[Any, Any, Any]:
         model_repo = options.get("modelRepo", DEFAULT_MODEL_REPO)
+        requested_device = str(options.get("device") or "auto")
         emit("model", f"Preparing {model_display_name(model_repo)} runtime")
         import torch as torch_module
-
-        device = choose_device(options["device"])
-        device_key = str(device)
 
         if (
             self.model is not None
             and self.torch is not None
+            and self.device_obj is not None
             and self.model_repo == model_repo
-            and self.device == device_key
+            and self.requested_device == requested_device
         ):
+            if self.device_obj.type == "cuda" and self.device_obj.index is not None:
+                torch_module.cuda.set_device(self.device_obj.index)
             emit(
                 "model_ready",
-                f"{model_display_name(model_repo)} is already loaded on {device_key}.",
+                f"{model_display_name(model_repo)} is already loaded on {self.device}.",
                 modelRepo=model_repo,
-                device=device_key,
+                device=self.device,
             )
-            return self.torch, self.model
+            return self.torch, self.model, self.device_obj
+
+        device = choose_device(requested_device)
+        device_key = str(device)
 
         self.clear()
         if is_mda_model(model_repo):
@@ -856,16 +935,18 @@ class ModelCache:
         self.model = model
         self.model_repo = model_repo
         self.device = device_key
+        self.device_obj = device
+        self.requested_device = requested_device
         emit(
             "model_ready",
             f"{model_display_name(model_repo)} loaded on {device_key}.",
             modelRepo=model_repo,
             device=device_key,
         )
-        return torch_module, model
+        return torch_module, model, device
 
 
-def warm_model(torch: Any, model: Any, options: dict[str, Any]) -> None:
+def warm_model(torch: Any, model: Any, options: dict[str, Any], device: Any) -> None:
     from PIL import Image
 
     model_repo = options.get("modelRepo", DEFAULT_MODEL_REPO)
@@ -874,7 +955,7 @@ def warm_model(torch: Any, model: Any, options: dict[str, Any]) -> None:
         warm_path = Path(temp) / "warmup.png"
         Image.new("RGB", (64, 64), (0, 0, 0)).save(warm_path)
         if is_mda_model(model_repo):
-            mda_depth_for_image(torch, model, warm_path, {**options, "processRes": 112}, choose_device(options["device"]))
+            mda_depth_for_image(torch, model, warm_path, {**options, "processRes": 112}, device)
         else:
             with torch.inference_mode():
                 model.inference(
@@ -892,6 +973,7 @@ def run_job(job: dict[str, Any], cache: ModelCache | None = None) -> None:
     convert_webp = bool(options.get("convertWebp", False))
     model = None
     torch = None
+    active_device = None
     download_only = bool(job.get("download_only", False))
     preload_only = bool(job.get("preload_only", False))
     overwrite = bool(options.get("overwrite", False))
@@ -901,8 +983,8 @@ def run_job(job: dict[str, Any], cache: ModelCache | None = None) -> None:
             emit("done", "Depth generation is disabled; model preload skipped.")
             return
         model_cache = cache or ModelCache()
-        torch, model = model_cache.load(options, Path(job["model_dir"]), Path(job["env_dir"]))
-        warm_model(torch, model, options)
+        torch, model, active_device = model_cache.load(options, Path(job["model_dir"]), Path(job["env_dir"]))
+        warm_model(torch, model, options, active_device)
         emit("done", f"{model_display_name(options.get('modelRepo', DEFAULT_MODEL_REPO))} is loaded and ready.")
         return
 
@@ -917,7 +999,7 @@ def run_job(job: dict[str, Any], cache: ModelCache | None = None) -> None:
 
     if generate_depth:
         model_cache = cache or ModelCache()
-        torch, model = model_cache.load(options, Path(job["model_dir"]), Path(job["env_dir"]))
+        torch, model, active_device = model_cache.load(options, Path(job["model_dir"]), Path(job["env_dir"]))
 
     succeeded = 0
     failures: list[str] = []
@@ -949,7 +1031,8 @@ def run_job(job: dict[str, Any], cache: ModelCache | None = None) -> None:
                 with TemporaryDirectory(prefix="depthmapai-") as temp:
                     inference_path = resized_input_for(image_path, options, Path(temp))
                     if is_mda_model(options.get("modelRepo", DEFAULT_MODEL_REPO)):
-                        depth = mda_depth_for_image(torch, model, inference_path, options, choose_device(options["device"]))
+                        assert active_device is not None
+                        depth = mda_depth_for_image(torch, model, inference_path, options, active_device)
                     else:
                         with torch.inference_mode():
                             prediction = model.inference(
