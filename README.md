@@ -1,8 +1,8 @@
 # DepthMap AI Generator
 
-DepthMap AI Generator is a local desktop batch tool for creating depth maps and
-WebP files from images and folders. It is designed for AI image workflows that
-need ControlNet-style depth maps without running ComfyUI.
+DepthMap AI Generator is a local desktop batch tool for creating **depth maps**,
+**surface normal maps**, and WebP files from images and folders — with both a
+1-click desktop UI and a local headless Agent API, without running ComfyUI.
 
 This application was created as a base tool for adding depth to 2D images and
 for preparing source maps used by game effects, parallax views, and other 2.5D
@@ -165,7 +165,7 @@ npm run release:build
 Expected Windows outputs:
 
 - `release\portable\depth-map-ai-generator.exe`
-- `release\installer\DepthMap AI Generator_26.12.3_x64-setup.exe`
+- `release\installer\DepthMap AI Generator_26.12.14_x64-setup.exe`
 
 `src-tauri\target\release` is Tauri's raw build output. `release\portable` and
 `release\installer` are the published artifact folders that should be used for
